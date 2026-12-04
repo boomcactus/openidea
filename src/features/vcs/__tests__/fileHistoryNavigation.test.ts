@@ -12,6 +12,7 @@ import { registerVcsActions } from "../actions";
 const mocks = vi.hoisted(() => ({
   openVcsDiff: vi.fn(),
   openRevisionFile: vi.fn(),
+  showComparisonInToolWindow: vi.fn(),
   showWorktreeComparison: vi.fn(),
   openDialog: vi.fn(),
   notify: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock("../revisionInput", async (importOriginal) => ({
 }));
 vi.mock("../compareTool", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../compareTool")>()),
+  showComparisonInToolWindow: mocks.showComparisonInToolWindow,
   showWorktreeComparison: mocks.showWorktreeComparison,
 }));
 vi.mock("../dialogs", async (importOriginal) => ({
@@ -68,6 +70,7 @@ let unregisterPane: (() => void) | undefined;
 beforeEach(() => {
   mocks.openVcsDiff.mockReset();
   mocks.openRevisionFile.mockReset();
+  mocks.showComparisonInToolWindow.mockReset();
   mocks.showWorktreeComparison.mockReset();
   mocks.openDialog.mockReset();
   mocks.notify.mockReset();
@@ -315,7 +318,11 @@ describe("File History actions", () => {
     await getAction("vcs.log.compareVersions")!.run({ arg: [newer, older], ctx: {} });
 
     expect(mocks.openVcsDiff).not.toHaveBeenCalled();
-    expect(mocks.openDialog).toHaveBeenCalled();
+    expect(mocks.showComparisonInToolWindow).toHaveBeenCalledWith(
+      { rev: older.id, label: older.shortId },
+      { rev: newer.id, label: newer.shortId },
+      { scope: undefined, repo: "/repo" },
+    );
   });
 
   it("keeps Compare Versions restricted to exactly two commits", async () => {
@@ -328,7 +335,7 @@ describe("File History actions", () => {
     await getAction("vcs.log.compareVersions")!.run({ arg: commits, ctx: {} });
 
     expect(mocks.openVcsDiff).not.toHaveBeenCalled();
-    expect(mocks.openDialog).not.toHaveBeenCalled();
+    expect(mocks.showComparisonInToolWindow).not.toHaveBeenCalled();
   });
 
   it("uses the active File History scope when Compare with Local is invoked without an argument", async () => {

@@ -39,6 +39,10 @@ test("Branch comparison reuses one editor tab and keeps both commit ranges indep
       h.vcs_log_refs = () => ({});
       h.vcs_config_get = () => null;
       h.vcs_commit_files = () => [];
+      h.vcs_diff_revisions = () => [{ path: "src/settlement.ts", kind: "modified", oldPath: null }];
+      h.vcs_file_at = ({ rev }) =>
+        rev === `refs/heads/${branch}` ? "export const settled = false;\n" : "export const settled = true;\n";
+      h.vcs_file_mode = () => "100644";
       h.vcs_log_details_batch = ({ revisions }) =>
         (revisions as string[]).map(() => ({ message: "", containingBranches: [], signature: "N" }));
       h.vcs_log = ({ query }) => {
@@ -96,18 +100,30 @@ test("Branch comparison reuses one editor tab and keeps both commit ranges indep
   await expect(incoming.getByRole("option")).toBeVisible();
   await expect(outgoing.getByRole("option")).toBeVisible();
   await page.getByRole("button", { name: "Show Branch Diff", exact: true }).click();
-  await expect
-    .poll(() => ipcCalls(page, "window_open_comparison"))
-    .toMatchObject([
-      {
-        comparison: {
-          from: { rev: `refs/heads/${branch}` },
-          to: { rev: `refs/heads/${current}` },
-          repo: "/dev/acme-api",
-        },
-      },
-    ]);
-  await page.getByRole("tablist", { name: "Editor tabs" }).getByRole("button", { name: "Close Tab" }).click();
+  expect(await ipcCalls(page, "window_open_comparison")).toEqual([]);
+  const compareStripe = page.locator('[data-stripe-button="compare"]');
+  await expect(compareStripe).toBeVisible();
+  await expect(compareStripe).toHaveAttribute("aria-pressed", "true");
+  await expect(compareStripe).toContainText("1");
+  await expect(
+    page.getByRole("tablist", { name: "Comparisons" }).getByRole("tab", { name: new RegExp(`${branch} ↔ ${current}`) }),
+  ).toBeVisible();
+
+  const changedTree = page.getByRole("tree", { name: "Changed files" });
+  await expect(changedTree.getByText("settlement.ts", { exact: true })).toBeVisible();
+  await changedTree.getByText("settlement.ts", { exact: true }).dblclick();
+  const tabs = page.getByRole("tablist", { name: "Editor tabs" });
+  await expect(tabs.getByRole("tab", { name: new RegExp(`settlement\\.ts \\(${branch}`) })).toBeVisible();
+
+  await page.getByRole("button", { name: "Close Comparison", exact: true }).click();
+  await expect(compareStripe).toHaveCount(0);
+
+  await page
+    .getByRole("tablist", { name: "Editor tabs" })
+    .getByRole("tab", { name: new RegExp(`^Compare ${current}`) })
+    .locator("..")
+    .getByRole("button", { name: "Close Tab" })
+    .click();
   await expect(incomingPane).toHaveCount(0);
   await expect(outgoingPane).toHaveCount(0);
   const openScopes = await page.evaluate(async () => {

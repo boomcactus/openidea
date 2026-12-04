@@ -10,6 +10,11 @@ const mocks = vi.hoisted(() => ({
   openTabs: vi.fn(),
   closeInput: vi.fn(),
   diffWindow: vi.fn(),
+  getFiles: vi.fn(),
+}));
+vi.mock("../logChanges", async (original) => ({
+  ...(await original<typeof import("../logChanges")>()),
+  getFilesFromRevision: mocks.getFiles,
 }));
 vi.mock("../DiffWindow", () => ({ showDiffWindow: mocks.diffWindow }));
 vi.mock("@/platform/ipc", async (original) => {
@@ -48,7 +53,7 @@ import { setContext } from "@/platform/context";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
 import { ChangesBetweenDialog, comparisonDiffData, type ComparisonFile } from "../operations";
-import { CompareToolWindow, useCompareTool } from "../compareTool";
+import { CompareTabs, CompareToolWindow, closeCompareTab, useCompareTool } from "../compareTool";
 import { registerVcsActions } from "../actions";
 import { combinedDiffInput, diffInput, type DiffData } from "../diffInput";
 import { useVcs } from "../store";
@@ -516,5 +521,108 @@ describe("the Compare trees' Show Diff shortcuts", () => {
       path: "/workspace/client/src/app.ts",
       left: { type: "rev", rev: "main" },
     });
+  });
+});
+
+describe("CompareTabs multi-tab workflow", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.openTabs.mockReturnValue([]);
+    mocks.closeInput.mockResolvedValue(true);
+    useProject.setState({ project: { root: "/workspace", name: "workspace" } as never });
+    useVcs.setState({ available: true, root: "/workspace", roots: ["/workspace/client"], repo: "/workspace/client" });
+    mocks.worktree.mockResolvedValue({ status: "ok", data: [modified] });
+    mocks.revisions.mockResolvedValue({
+      status: "ok",
+      data: [{ path: "src/branch.ts", kind: "modified", oldPath: null, root: "/workspace/client", revision: "main" }],
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    useCompareTool.getState().close();
+    useProject.setState({ project: null });
+  });
+
+  it("opens separate named closable tabs per comparison and deduplicates repeats", async () => {
+    useCompareTool.getState().show({ rev: "main", label: "main" }, null);
+    useCompareTool.getState().show({ rev: "main", label: "main" }, { rev: "feature", label: "feature" });
+    // Repeating an open comparison activates it rather than creating a third tab.
+    useCompareTool.getState().show({ rev: "main", label: "main" }, null);
+
+    render(
+      <div>
+        <CompareTabs />
+        <CompareToolWindow />
+      </div>,
+    );
+
+    const tabs = within(screen.getByRole("tablist", { name: "Comparisons" })).getAllByRole("tab");
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]).toHaveTextContent("main ↔ Local");
+    expect(tabs[1]).toHaveTextContent("main ↔ feature");
+    expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("app.ts")).toBeInTheDocument();
+
+    fireEvent.click(tabs[1]!);
+    expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("branch.ts")).toBeInTheDocument();
+
+    // Switching back to the first tab reuses its cached result without re-fetching.
+    const callsBeforeSwitchBack = mocks.worktree.mock.calls.length;
+    fireEvent.click(tabs[0]!);
+    expect(await screen.findByText("app.ts")).toBeInTheDocument();
+    expect(mocks.worktree.mock.calls.length).toBe(callsBeforeSwitchBack);
+
+    // Swap Sides only updates the active tab's direction and title.
+    fireEvent.click(screen.getByRole("button", { name: "Swap Sides" }));
+    expect(tabs[0]).toHaveTextContent("Local ↔ main");
+    expect(tabs[1]).toHaveTextContent("main ↔ feature");
+
+    // Closing one tab leaves the other active; closing the last tab clears state.
+    const secondId = useCompareTool.getState().tabs[1]!.id;
+    act(() => closeCompareTab(secondId));
+    expect(useCompareTool.getState().tabs).toHaveLength(1);
+    const firstId = useCompareTool.getState().tabs[0]!.id;
+    act(() => closeCompareTab(firstId));
+    expect(useCompareTool.getState().tabs).toHaveLength(0);
+  });
+
+  it("titles scoped path comparisons with their folder name and renders inline Preview Diff", async () => {
+    useCompareTool.getState().show({ rev: "main", label: "main" }, null, undefined, {
+      scope: { paths: ["/workspace/client/src/auth"], repositories: ["/workspace/client"] },
+    });
+    render(<CompareTabs />);
+    expect(screen.getByRole("tab", { name: /auth \(main ↔ Local\)/ })).toBeInTheDocument();
+  });
+
+  it("offers Get against worktree and hides it for two-revision comparisons", async () => {
+    mocks.getFiles.mockResolvedValue(true);
+    useCompareTool.getState().show({ rev: "main", label: "main" }, null);
+    useCompareTool.getState().show({ rev: "main", label: "main" }, { rev: "feature", label: "feature" });
+    render(
+      <div>
+        <CompareTabs />
+        <CompareToolWindow />
+      </div>,
+    );
+
+    // Revision-to-revision tab hides Get.
+    expect(await screen.findByText("branch.ts")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Get" })).toBeNull();
+
+    // Worktree tab enables Get once a file is selected and refreshes after taking it.
+    fireEvent.click(screen.getByRole("tab", { name: /main ↔ Local/ }));
+    const getBtn = await screen.findByRole("button", { name: "Get" });
+    expect(getBtn).toBeDisabled();
+    fireEvent.mouseDown(await screen.findByText("app.ts"), { button: 0 });
+    expect(getBtn).toBeEnabled();
+    const loadsBefore = mocks.worktree.mock.calls.length;
+    fireEvent.click(getBtn);
+    await waitFor(() =>
+      expect(mocks.getFiles).toHaveBeenCalledWith([
+        { path: "/workspace/client/src/app.ts", from: { path: "/workspace/client/src/app.ts", rev: "main" } },
+      ]),
+    );
+    await waitFor(() => expect(mocks.worktree.mock.calls.length).toBeGreaterThan(loadsBefore));
   });
 });

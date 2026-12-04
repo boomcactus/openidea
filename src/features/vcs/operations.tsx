@@ -5,25 +5,15 @@ import { commitKey, commitRepo, type RepoCommit } from "./multiRoot";
  * Commit, Reset Current Branch to Here, New Tag, Compare with Local).
  */
 import { useEffect, useId, useMemo, useState } from "react";
-import type {
-  ApplyCommitOptions,
-  ChangedFile,
-  Commit,
-  CompareResult,
-  GitOperation,
-  HistoryTip,
-  ResetMode,
-} from "@/bindings";
+import type { ApplyCommitOptions, Commit, GitOperation, HistoryTip, ResetMode } from "@/bindings";
 import { executeAction } from "@/platform/actions";
-import { call, commands, IpcError, isCancelled, isTauri, nextRequestId } from "@/platform/ipc";
+import { call, commands, IpcError, isCancelled, nextRequestId } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { workflowSettings } from "@/platform/workflowSettings";
-import { Button, Checkbox, Dialog, Icon, Input, Radio, Select, Spinner, T, Toolbar } from "@/ui";
-import { useFilePresentation } from "@/ui/filePresentation";
+import { Button, Checkbox, Dialog, Icon, Input, Radio, Select, T, Toolbar } from "@/ui";
 import { notifications } from "@/workbench/contributions";
 import { ask } from "@/workbench/messages";
-import { windowBackgroundHex } from "@/workbench/theme";
-import { diffInput, openVcsDiff, vcsDiffInFront, type DiffData, type DiffSide } from "./diffInput";
+import { diffInput, openVcsDiff, vcsDiffInFront, type DiffData } from "./diffInput";
 import { confirmDialog, openDialog, promptText } from "./dialogs";
 import { KIND_COLOR, fileCount } from "./model";
 import {
@@ -59,11 +49,19 @@ import styles from "./common.module.css";
 import resetStyles from "./ResetDialog.module.css";
 import tagStyles from "./TagDialog.module.css";
 import { ComparisonTree, chainedDiff } from "./ComparisonTree";
-import { showWorktreeComparison } from "./compareTool";
-import { buildFileTree, type FileTreeNode } from "./fileTree";
-import { filesUnder, getFilesFromRevision, type RevisionFile } from "./logChanges";
+import { ComparisonNotices, renderWorktreeFileIcon } from "./ComparisonNotices";
+import {
+  buildComparisonTree,
+  comparisonDiffData,
+  comparisonRevisionFiles,
+  useComparisonResult,
+  type ComparisonFile,
+  type Revision,
+  type ScopedComparison,
+} from "./comparisonModel";
+import { showComparisonInToolWindow, showWorktreeComparison } from "./compareTool";
+import { filesUnder, getFilesFromRevision } from "./logChanges";
 import { tx, txPart } from "@/platform/i18n";
-import { displayPath } from "./compareData";
 import { repositoryPath } from "./repositoryPaths";
 import { RepoPicker } from "./RepoPicker";
 import { openRevisionFile } from "./revisionInput";
@@ -1055,7 +1053,12 @@ export function showCompareVersions(older: Commit, newer: Commit, historyTarget?
     });
     return;
   }
-  showComparison({ rev: older.id, label: short(older.id) }, { rev: newer.id, label: short(newer.id) });
+  showComparison(
+    { rev: older.id, label: short(older.id) },
+    { rev: newer.id, label: short(newer.id) },
+    undefined,
+    commitRepo(older) ?? commitRepo(newer) ?? currentRepo(),
+  );
 }
 
 /** Files that differ between two revisions (e.g. two branches from Compare with Current) of `repo`. */
@@ -1068,98 +1071,18 @@ export function showPathComparison(paths: string[], rev: string, repositories: s
 }
 
 function showComparison(from: Revision, to: Revision | null, scope?: ScopedComparison, repo = currentRepo()) {
-  if (!isTauri()) {
-    openDialog((close) => <ChangesBetweenDialog from={from} to={to} scope={scope} repo={repo} onClose={close} />);
-    return;
-  }
-  const comparison = { from, to, scope: scope ?? null, repo };
-  void call(commands.windowOpenComparison(comparison, windowBackgroundHex())).catch((error) =>
-    notifications().notify({ level: "error", title: "Could not open comparison", body: String(error) }),
-  );
+  showComparisonInToolWindow(from, to, { scope, repo });
 }
 
-export interface Revision {
-  rev: string;
-  label: string;
-}
+export {
+  comparisonDiffData,
+  comparisonEmpty,
+  comparisonRevisionFiles,
+  type ComparisonFile,
+  type Revision,
+} from "./comparisonModel";
 
-interface ScopedComparison {
-  paths: string[];
-  repositories: string[] | null;
-}
-
-export interface ComparisonFile extends ChangedFile {
-  root: string;
-  revision: string;
-  added?: number;
-  removed?: number;
-}
-
-interface ComparisonResults {
-  repositories: Array<Omit<CompareResult["repositories"][number], "files" | "revision"> & { files: ComparisonFile[] }>;
-  skippedPaths: CompareResult["skippedPaths"];
-}
-
-function WorktreeFileIcon({ path }: { path: string }) {
-  const { icon } = useFilePresentation(path);
-  return <Icon name={icon} size={14} />;
-}
-
-/** A working-tree file shows the Project tree's icon (Java and Kotlin declarations, Spring config). */
-function renderWorktreeFileIcon(file: ComparisonFile) {
-  if (!file.root || file.kind === "deleted") return null;
-  return <WorktreeFileIcon path={repositoryPath(file.root, file.path)} />;
-}
-
-/**
- * Diff content of one comparison file. `swapped` exchanges the two sides
- * (the Compare tool window's Swap Sides), for worktree and revision diffs alike.
- */
-export function comparisonDiffData(
-  file: ComparisonFile,
-  from: Revision,
-  to: Revision | null,
-  swapped: boolean,
-): DiffData {
-  const missing = (label: string): DiffSide => ({ type: "text", text: "", label });
-  const path = repositoryPath(file.root, file.path);
-  const left: DiffSide =
-    file.kind === "added" || file.kind === "untracked"
-      ? missing("(does not exist)")
-      : {
-          type: "rev",
-          rev: file.revision,
-          label: from.label,
-          path: file.oldPath ? repositoryPath(file.root, file.oldPath) : undefined,
-        };
-  const right: DiffSide =
-    file.kind === "deleted"
-      ? missing("(deleted)")
-      : !to
-        ? { type: "worktree" }
-        : { type: "rev", rev: to.rev, label: to.label };
-  return swapped ? { path, left: right, right: left } : { path, left, right };
-}
-
-/**
- * Get: what the working files take from the compared revision. A file the revision lacks is
- * deleted; a renamed one goes back to its old name.
- */
-export function comparisonRevisionFiles(file: ComparisonFile): RevisionFile[] {
-  const path = repositoryPath(file.root, file.path);
-  if (file.kind === "added" || file.kind === "untracked") return [{ path }];
-  if (!file.oldPath) return [{ path, from: { path, rev: file.revision } }];
-  const old = repositoryPath(file.root, file.oldPath);
-  return [{ path }, { path: old, from: { path: old, rev: file.revision } }];
-}
-
-export function comparisonEmpty(revision: string, repositories: number): string {
-  return repositories === 1
-    ? tx`No changes against ${revision} in 1 repository`
-    : tx`No changes against ${revision} in ${repositories} repositories`;
-}
-
-/** Shared branch/commit comparison surface, also used for directory selections. */
+/** Shared branch/commit comparison surface used by ChangesBetweenDialog and ComparisonWindow. */
 export function ChangesBetweenDialog({
   from,
   to,
@@ -1197,86 +1120,26 @@ export function ChangesBetweenDialog({
 }) {
   const [repo] = useState(() => repositories?.[0] ?? (givenRepo === undefined ? currentRepo() : givenRepo));
   const [root] = useState(() => repo ?? currentRepoRoot());
-  const [result, setResult] = useState<ComparisonResults | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [current, setCurrentState] = useState<ComparisonFile | null>(null);
   const [loads, setLoads] = useState(0);
   const setCurrent = (file: ComparisonFile | null) => {
     setCurrentState(file);
     onSelect?.(file);
   };
-  const fromRev = from.rev;
-  const toRev = to?.rev ?? null;
+  const { result, files, error } = useComparisonResult({
+    fromRev: from.rev,
+    toRev: to?.rev ?? null,
+    scope,
+    repositories,
+    repo,
+    root,
+    refreshTick: loads,
+  });
   const grouped = !!scope || (repositories?.length ?? 0) > 1;
-  useEffect(() => {
-    let alive = true;
-    let pending = true;
-    const request = nextRequestId();
-    const compareRepo = async (repo: string | null, root: string) => {
-      const changes = await call(
-        toRev ? commands.vcsDiffRevisions(repo, fromRev, toRev) : commands.vcsDiffWithWorktree(repo, fromRev),
-      );
-      return {
-        root,
-        files: changes.map((f) => ({ ...f, root, revision: fromRev })),
-        error: null,
-        missingRevision: false,
-      };
-    };
-    const load = async () => {
-      if (scope) {
-        const r = await call(commands.vcsComparePaths(scope.paths, fromRev, scope.repositories, request));
-        if (!alive) return;
-        setResult({
-          skippedPaths: r.skippedPaths,
-          repositories: r.repositories.map(({ revision, files, ...repo }) => ({
-            ...repo,
-            files: revision ? files.map((f) => ({ ...f, root: repo.root, revision })) : [],
-          })),
-        });
-        return;
-      }
-      const results =
-        repositories && repositories.length > 1
-          ? await Promise.all(
-              repositories.map((root) =>
-                compareRepo(root, root).catch((error) => ({
-                  root,
-                  files: [],
-                  error: errorMessage(error),
-                  missingRevision: false,
-                })),
-              ),
-            )
-          : [await compareRepo(repo, root ?? "")];
-      if (alive) setResult({ repositories: results, skippedPaths: [] });
-    };
-    void load()
-      .catch((e) => alive && setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => {
-        pending = false;
-      });
-    return () => {
-      alive = false;
-      if (scope && pending) void commands.cancelRequest(request);
-    };
-  }, [fromRev, toRev, repo, root, scope, repositories, loads]);
-  const files = useMemo(() => result?.repositories.flatMap((repo) => repo.files) ?? null, [result]);
-  const tree = useMemo(() => {
-    if (!grouped) return buildFileTree(files ?? [], (f) => f.path);
-    const results = result?.repositories ?? [];
-    return (scope ? results : results.filter((r) => r.files.length)).map((r): FileTreeNode<ComparisonFile> => {
-      const prefix = (nodes: FileTreeNode<ComparisonFile>[]): FileTreeNode<ComparisonFile>[] =>
-        nodes.map((n) => ({ ...n, key: `${r.root}:${n.key}`, children: prefix(n.children) }));
-      return {
-        key: r.root,
-        name: repoName(r.root),
-        file: null,
-        count: r.files.length,
-        children: prefix(buildFileTree(r.files, (f) => f.path)),
-      };
-    });
-  }, [files, result, grouped, scope]);
+  const tree = useMemo(
+    () => buildComparisonTree(result, files, { grouped, scopePresent: !!scope }),
+    [result, files, grouped, scope],
+  );
   const ordered = useMemo(() => filesUnder(tree), [tree]);
   useEffect(() => {
     onFiles?.(ordered);
@@ -1287,11 +1150,6 @@ export function ChangesBetweenDialog({
     ? tx`Changes between ${from.label} and ${to.label}`
     : tx`Changes between ${from.label} and Local Working Tree`;
   const count = files ? fileCount(files.length) : "";
-  const successful = result?.repositories.filter((r) => !r.error && !r.missingRevision).length ?? 1;
-  const allMissing = !!result?.repositories.length && result.repositories.every((r) => r.missingRevision);
-  const skipped = result?.skippedPaths.map((path) => displayPath(path)) ?? [];
-  const skippedNames = skipped.slice(0, 5).join(", ");
-  const skippedLabel = skipped.length > 5 ? tx`${skippedNames} and ${skipped.length - 5} more` : skippedNames;
   const caption = files ? `${title} — ${count}` : title;
   useEffect(() => {
     if (native) onCaption?.(caption);
@@ -1317,39 +1175,7 @@ export function ChangesBetweenDialog({
   };
   const contents = (
     <>
-      {error && (
-        <div className={styles.error} role="alert">
-          {error}
-        </div>
-      )}
-      {result?.skippedPaths.length ? (
-        <div className={styles.compareNotice}>{tx`Skipped content outside Git repositories: ${skippedLabel}`}</div>
-      ) : null}
-      {allMissing ? (
-        <div className={styles.empty} role="status">
-          {tx`No repository in the selection has revision ${from.label}`}
-        </div>
-      ) : (
-        result?.repositories
-          .filter((r) => r.error || r.missingRevision)
-          .map((r) => (
-            <div key={r.root} className={styles.compareNotice} role={r.missingRevision ? "status" : "alert"}>
-              {r.missingRevision
-                ? tx`${repoName(r.root)} has no revision ${from.label}`
-                : tx`Cannot compare ${repoName(r.root)} against ${from.label}: ${r.error}`}
-            </div>
-          ))
-      )}
-      {!files && !error ? (
-        <div className={styles.empty}>
-          <Spinner size={14} />
-        </div>
-      ) : null}
-      {files && !files.length && successful > 0 ? (
-        <div className={styles.empty} role="status">
-          {comparisonEmpty(from.label, successful)}
-        </div>
-      ) : null}
+      <ComparisonNotices result={result} files={files} error={error} fromLabel={from.label} />
       {files && files.length > 0 ? (
         <ComparisonTree
           tree={tree}

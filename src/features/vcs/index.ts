@@ -88,6 +88,7 @@ import {
   useVcs,
 } from "./store";
 import { installRootSync } from "./rootSync";
+import { closeCompareTool } from "./compareTool";
 import { tx } from "@/platform/i18n";
 import { call, commands, nextRequestId } from "@/platform/ipc";
 import { openExternalUrl } from "@/platform/openUrl";
@@ -514,6 +515,10 @@ export function activate(): () => void {
     // Everything that shows or runs Git: registered only while Settings › Git › Enable Git integration
     // is on, or while the project has a working copy of another system (Git's own parts hidden by `vcsKind`).
     whileVcsEnabled(registerGitContributions),
+    useVcs.subscribe((s, prev) => {
+      if (s.root !== prev.root) closeCompareTool();
+    }),
+    () => closeCompareTool(),
   ];
   return () => {
     onConflictsChanged(() => undefined);
